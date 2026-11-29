@@ -1,0 +1,61 @@
+name: dbcheck
+on:
+  workflow_dispatch:
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: egress
+        run: echo "egress ip: $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
+      - name: dns
+        run: |
+          python3 - <<'PY'
+          import socket
+          host='voidhex.database.windows.net'
+          try:
+              ips=sorted({a[4][0] for a in socket.getaddrinfo(host,1433)})
+              print('DNS OK',host,'->',ips)
+          except Exception as e:
+              print('DNS FAIL',host,repr(e))
+          PY
+      - name: tcp1433
+        run: |
+          python3 - <<'PY'
+          import socket,time
+          host='voidhex.database.windows.net'
+          try:
+              ips=sorted({a[4][0] for a in socket.getaddrinfo(host,1433)})
+          except Exception as e:
+              print('DNS FAIL',repr(e)); ips=[]
+          for ip in ips:
+              t=time.time()
+              try:
+                  s=socket.create_connection((ip,1433),timeout=15); s.close()
+                  print('TCP OPEN',ip,'%.2fs'%(time.time()-t))
+              except Exception as e:
+                  print('TCP FAIL',ip,repr(e)[:160],'%.2fs'%(time.time()-t))
+          PY
+      - name: install
+        run: pip install pymssql==2.4.6
+      - name: sqllogin
+        env:
+          AZSQL_PWD: ${{ secrets.AZSQL_PWD }}
+        run: |
+          python3 - <<'PY'
+          import os,pymssql
+          srv='voidhex.database.windows.net'; user='voidhex'; pwd=os.environ['AZSQL_PWD']
+          for db in ['voidhex','goldengatex','slot-pgsoft','slot-ggx-pragmatic','master']:
+              try:
+                  c=pymssql.connect(server=srv,user=user,password=pwd,database=db,timeout=30,login_timeout=30)
+                  cur=c.cursor()
+                  cur.execute("SELECT @@VERSION, DB_NAME(), SUSER_SNAME(), GETDATE()")
+                  row=cur.fetchone()
+                  cur.execute("SELECT COUNT(*) FROM sys.tables")
+                  n=cur.fetchone()[0]
+                  print('OK',db,'| db=',row[1],'| login=',row[2],'| now=',row[3],'| tables=',n)
+                  print('   version:',str(row[0]).splitlines()[0])
+                  c.close()
+              except Exception as e:
+                  print('FAIL',db,type(e).__name__,str(e)[:300])
+          PY
