@@ -1,0 +1,37 @@
+name: httptest
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: 'base url'
+        required: true
+        default: 'https://bs.sxvwlkohlv.com'
+      tok_admin:
+        required: true
+        default: ''
+      tok_landing:
+        required: true
+        default: ''
+      tok_rand:
+        required: true
+        default: ''
+      tok_bad:
+        required: true
+        default: ''
+jobs:
+  h:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: run
+        env:
+          BASE: ${{ github.event.inputs.base }}
+          TOK_ADMIN: ${{ github.event.inputs.tok_admin }}
+          TOK_LANDING: ${{ github.event.inputs.tok_landing }}
+          TOK_RAND: ${{ github.event.inputs.tok_rand }}
+          TOK_BAD: ${{ github.event.inputs.tok_bad }}
+        run: |
+          echo "EGRESS_IP=$(curl -s --max-time 15 https://api.ipify.org)"
+          curl -s --max-time 15 https://www.cloudflare.com/cdn-cgi/trace | grep -E '^(ip|loc|colo)='
+          python3 test_matrix.py
