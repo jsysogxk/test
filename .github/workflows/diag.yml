@@ -1,0 +1,35 @@
+name: diag
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  d:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: install
+        run: pip install --quiet pymssql
+      - name: egress
+        run: |
+          echo "egress $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
+      - name: diag
+        env:
+          CANDS: ${{ secrets.SWEEP_CANDS }}
+        run: |
+          python3 - <<'PY'
+          import os, json, time
+          import pymssql
+          SERVER='oroplay.database.windows.net'; PORT=1433
+          PLAN=json.loads(os.environ['CANDS'])
+          print('DIAG_PLAN=%d'%len(PLAN), flush=True)
+          for u,pw,db in PLAN:
+              t0=time.time()
+              try:
+                  c=pymssql.connect(server=SERVER,port=PORT,user=u,password=pw,database=db,login_timeout=20,timeout=20)
+                  print('OK LOGIN=%s DB=%s TIME=%.1f'%(u,db,time.time()-t0), flush=True)
+                  try: c.close()
+                  except Exception: pass
+              except Exception as e:
+                  print('ERR LOGIN=%s DB=%s TIME=%.1f NUMBER=%r TEXT=%r'%(u,db,time.time()-t0,getattr(e,'number',None),str(e).replace('\n',' ')[:300]), flush=True)
+          PY
