@@ -1,0 +1,36 @@
+name: recon8085b
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        run: |
+          set +e
+          TARGET=168.144.24.205
+          echo "EGRESS=$(curl -s --max-time 10 https://api.ipify.org)"
+          echo "=== port 80 ==="
+          curl -s --max-time 12 -o /tmp/p80 -w 'CODE=%{http_code} SIZE=%{size_download} CT=%{content_type}\n' "http://${TARGET}/" 2>&1
+          echo "BODY80: $(head -c 200 /tmp/p80 | tr -d '\000' | tr '\n' ' ')"
+          echo "=== port 443 ==="
+          curl -sk --max-time 12 -o /tmp/p443 -w 'CODE=%{http_code} SIZE=%{size_download} CT=%{content_type}\n' "https://${TARGET}/" 2>&1
+          echo "BODY443: $(head -c 200 /tmp/p443 | tr -d '\000' | tr '\n' ' ')"
+          echo "=== port 8085 tcp ==="
+          python3 - <<'PY'
+          import socket,time
+          s=socket.socket();s.settimeout(10);t=time.time()
+          try: s.connect(("168.144.24.205",8085));print("8085 OPEN %.2fs"%(time.time()-t))
+          except Exception as e: print("8085 FAIL %.2fs %r"%(time.time()-t,e))
+          PY
+          echo "=== other nearby ports (common proxy/admin) ==="
+          python3 - <<'PY'
+          import socket
+          for p in (8080,8443,8000,8888,8081,9000,9090,3000,5000,1433,22):
+              s=socket.socket();s.settimeout(5)
+              try: s.connect(("168.144.24.205",p));print(p,"OPEN")
+              except Exception as e: print(p,"closed/timeout")
+              finally: s.close()
+          PY
+          echo "=== DONE ==="
