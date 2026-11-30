@@ -1,0 +1,25 @@
+name: recon8085c
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        run: |
+          set +e
+          T=168.144.24.205
+          echo "EGRESS=$(curl -s --max-time 10 https://api.ipify.org)"
+          echo "=== 8085 long connect (20s) ==="
+          timeout 22 bash -c "exec 3<>/dev/tcp/$T/8085" && echo "8085_TCP_OPEN" || echo "8085_TCP_FAIL rc=$?"
+          echo "=== 8443 TLS cert ==="
+          timeout 15 openssl s_client -connect ${T}:8443 -servername ${T} </dev/null 2>&1 | openssl x509 -noout -subject -issuer -dates 2>/dev/null
+          echo "=== 8443 curl root ==="
+          curl -skv --max-time 15 "https://${T}:8443/" -o /tmp/x8443 2>&1 | grep -E 'Connected|TLS|SSL|subject|issuer|HTTP/|Server:|< |error' | head -30
+          echo "8443 BODY: $(head -c 400 /tmp/x8443 | tr -d '\000' | tr '\n' ' ')"
+          echo "=== 8443 path sweep ==="
+          for p in / /health /status /metrics /swagger /api /appsettings.json /.env /admin; do
+            echo "[8443 $p] $(curl -sk --max-time 12 -o /tmp/y -w 'CODE=%{http_code} SIZE=%{size_download} CT=%{content_type}' "https://${T}:8443${p}" 2>/dev/null) BODY:$(head -c 200 /tmp/y | tr -d '\000' | tr '\n' ' ')"
+          done
+          echo "=== DONE ==="
