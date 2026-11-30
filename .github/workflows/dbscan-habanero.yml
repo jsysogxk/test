@@ -1,0 +1,242 @@
+name: dbscan-habanero
+on:
+  workflow_dispatch:
+    inputs:
+      path:
+        description: 'dropbox path'
+        required: true
+        default: '/DB Backup/slot-habanero.7z'
+      size:
+        description: 'expected size bytes'
+        required: true
+        default: '1394444404'
+      chash:
+        description: 'dropbox content_hash'
+        required: true
+        default: '53f5ad805add00112382f3b3207aafd7036b0a90bed50aea617d69938cb6ea70'
+concurrency:
+  group: dbscan-habanero
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full >/dev/null 2>&1 || sudo apt-get install -y -qq p7zip >/dev/null 2>&1
+          which 7z 7za 7zr || true
+          python3 -c "import requests,sys;print('python',sys.version.split()[0],'requests',requests.__version__)"
+          df -h / | tail -1
+      - name: egress
+        run: |
+          echo "runner egress ip: $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
+      - name: refresh-token
+        env:
+          DBX_KEY: ${{ secrets.DBX_KEY }}
+          DBX_SEC: ${{ secrets.DBX_SEC }}
+          DBX_RT: ${{ secrets.DBX_RT }}
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, urllib.request, urllib.parse
+          key=os.environ['DBX_KEY']; sec=os.environ['DBX_SEC']; rt=os.environ['DBX_RT']
+          data=urllib.parse.urlencode({'grant_type':'refresh_token','refresh_token':rt}).encode()
+          auth=base64.b64encode(f'{key}:{sec}'.encode()).decode()
+          req=urllib.request.Request('https://api.dropboxapi.com/oauth2/token',data=data,
+              headers={'Authorization':'Basic '+auth,'Content-Type':'application/x-www-form-urlencoded'})
+          with urllib.request.urlopen(req,timeout=60) as r:
+              j=json.loads(r.read().decode())
+          open('token.json','w').write(json.dumps({'access_token':j['access_token']}))
+          print('token refreshed, len',len(j['access_token']))
+          PY
+      - name: download
+        env:
+          DPATH: ${{ github.event.inputs.path }}
+          DSIZE: ${{ github.event.inputs.size }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,threading,queue,hashlib,socket,requests
+          _o=socket.getaddrinfo
+          def gai(h,p,family=0,type=0,proto=0,flags=0):
+              return _o(h,p,socket.AF_INET,type,proto,flags)
+          socket.getaddrinfo=gai
+          TOK=json.load(open('token.json'))['access_token']
+          path=os.environ['DPATH']; size=int(os.environ['DSIZE']); out='out.7z'
+          CH=4*1024*1024; NTH=8
+          fd=os.open(out,os.O_RDWR|os.O_CREAT); os.ftruncate(fd,size)
+          nch=(size+CH-1)//CH
+          q=queue.Queue()
+          for i in range(nch): q.put(i)
+          done=[]; fail=[]; lock=threading.Lock(); start=time.time(); bt=[0]
+          def dl(i):
+              cs=i*CH; ce=min(size,cs+CH)-1; clen=ce-cs+1
+              h={'Authorization':'Bearer '+TOK,'Dropbox-API-Arg':json.dumps({"path":path}),'Range':'bytes=%d-%d'%(cs,ce)}
+              for att in range(10):
+                  try:
+                      s=requests.Session()
+                      r=s.get('https://content.dropboxapi.com/2/files/download',headers=h,stream=True,timeout=(30,240))
+                      if r.status_code not in (200,206):
+                          time.sleep(1+att*1.5); s.close(); continue
+                      off=cs; got=0; buf=bytearray()
+                      for c in r.iter_content(1<<20):
+                          buf+=c
+                          if len(buf)>=1<<20:
+                              os.pwrite(fd,bytes(buf),off); off+=len(buf); got+=len(buf); buf=bytearray()
+                      if buf:
+                          os.pwrite(fd,bytes(buf),off); off+=len(buf); got+=len(buf)
+                      s.close()
+                      if got==clen:
+                          with lock:
+                              done.append(i); bt[0]+=got
+                              n=len(done)
+                              if n%20==0:
+                                  el=time.time()-start
+                                  print('done=%d/%d KBps=%d t=%ds'%(n,nch,bt[0]/1024/max(el,1),el),flush=True)
+                          return
+                  except Exception as e:
+                      time.sleep(1+att*1.5)
+              with lock: fail.append(i)
+          def worker():
+              while True:
+                  try: i=q.get_nowait()
+                  except queue.Empty: return
+                  dl(i)
+          ths=[threading.Thread(target=worker) for _ in range(NTH)]
+          [t.start() for t in ths]; [t.join() for t in ths]
+          os.close(fd)
+          el=time.time()-start
+          print('DOWNLOAD_DONE done=%d/%d fail=%d secs=%d agg_KBps=%d size=%d'%(len(done),nch,len(fail),el,bt[0]/1024/max(el,1),os.path.getsize(out)),flush=True)
+          if fail:
+              print('MISSING',fail[:40],flush=True)
+              raise SystemExit(3)
+          PY
+      - name: verify-content-hash
+        env:
+          CHASH: ${{ github.event.inputs.chash }}
+        run: |
+          python3 - <<'PY'
+          import os,hashlib,sys
+          ch=os.environ.get('CHASH','').strip(); f='out.7z'
+          B=4*1024*1024; overall=hashlib.sha256(); n=0
+          with open(f,'rb') as fp:
+              while True:
+                  b=fp.read(B)
+                  if not b: break
+                  overall.update(hashlib.sha256(b).digest()); n+=len(b)
+          got=overall.hexdigest()
+          print('size_on_disk',os.path.getsize(f),'bytes_hashed',n)
+          print('content_hash_computed',got)
+          print('content_hash_expected',ch)
+          print('VERIFY', 'OK' if (ch and got==ch) else 'MISMATCH_OR_NOEXPECTED')
+          if not ch or got!=ch:
+              sys.exit(1)
+          PY
+      - name: listmembers
+        env:
+          ZP: ${{ secrets.ZPASS }}
+        run: |
+          7z l -p"$ZP" out.7z | tail -100 || true
+      - name: extract
+        env:
+          ZP: ${{ secrets.ZPASS }}
+        run: |
+          mkdir -p x
+          7z x -y -p"$ZP" -ox out.7z > 7z.log 2>&1 || { echo "7z exit $?"; tail -60 7z.log; }
+          echo "=== 7z tail ==="; tail -20 7z.log || true
+          echo "=== extracted du ==="; du -sh x || true
+          find x -type f -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -80 || true
+      - name: scan
+        run: |
+          python3 - <<'PY'
+          import os,re,sys,zipfile
+          PATS=[
+           ('oroplay_dw', rb'oroplay\.database\.windows\.net'),
+           ('initial_catalog_oroplay', rb'Initial\s+Catalog\s*=\s*oroplay'),
+           ('server_192_168', rb'Server\s*=\s*192\.168\.[0-9.]+'),
+           ('any_database_windows', rb'[A-Za-z0-9_.\-]+\.database\.windows\.net'),
+           ('DATABASE_URL', rb'DATABASE_URL'),
+           ('data_source_192', rb'Data\s+Source\s*=\s*[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}'),
+           ('server_eq_named', rb'Server\s*=\s*[A-Za-z0-9_.\\\-]{2,}'),
+           ('user_id_pw', rb'User\s*ID\s*=.*?Password\s*='),
+           ('pwd_eq', rb'\bPwd\s*='),
+           ('sqlpassword', rb'Sqlpassword'),
+           ('za_conn', rb'DefaultConnection'),
+           ('integ_security', rb'Integrated\s+Security'),
+          ]
+          TOKPAT=re.compile(rb'\bToken\b', re.I); SKPAT=re.compile(rb'SecretKey', re.I)
+          def is_placeholder(v):
+              v=v.strip().strip(b'"\';, ')
+              return v in (b'', b'111', b'1111', b'000', b'0', b'test', b'Test')
+          def scan_bytes(data, member, hits, counts):
+              for name,pat in PATS:
+                  for m in re.finditer(pat,data,re.I):
+                      counts[name]=counts.get(name,0)+1
+                      if counts[name]<=150:
+                          s=max(0,m.start()-70); e=min(len(data),m.end()+140)
+                          ctx=re.sub(rb'\s+',b' ',data[s:e].replace(b'\x00',b' ')).strip()
+                          hits.append('['+member+'] <<'+name+'>> '+ctx.decode('latin-1','replace')[:300])
+              # non-'111' Token / SecretKey values
+              if b'Api' in data or b'Apis' in data or b'token' in data.lower() or b'secret' in data.lower():
+                  for m in re.finditer(rb'Token["\x00 ]{0,4}[=:,]{1,3}["\x00 ]{0,4}([A-Za-z0-9\-_\.]{0,120})', data, re.I):
+                      val=m.group(1)
+                      if not is_placeholder(val) and len(val.strip())>=6:
+                          counts['real_token']=counts.get('real_token',0)+1
+                          if counts['real_token']<=60:
+                              hits.append('['+member+'] <<real_token>> '+re.sub(rb'\s+',b' ',m.group(0)[:160].replace(b'\x00',b' ')).decode('latin-1','replace'))
+                  for m in re.finditer(rb'SecretKey["\x00 ]{0,4}[=:,]{1,3}["\x00 ]{0,4}([A-Za-z0-9\-_\.]{0,120})', data, re.I):
+                      val=m.group(1)
+                      if not is_placeholder(val) and len(val.strip())>=6:
+                          counts['real_secretkey']=counts.get('real_secretkey',0)+1
+                          if counts['real_secretkey']<=60:
+                              hits.append('['+member+'] <<real_secretkey>> '+re.sub(rb'\s+',b' ',m.group(0)[:160].replace(b'\x00',b' ')).decode('latin-1','replace'))
+          def scan_stream(fp_read, member, hits, counts):
+              BLK=4*1024*1024; OV=1024; tail=b''
+              while True:
+                  b=fp_read(BLK)
+                  if not b and not tail: break
+                  data=tail+b
+                  scan_bytes(data, member, hits, counts)
+                  tail=data[-OV:]
+                  if not b: break
+          root='x'; hits=[]; counts={}; members=0; total=0
+          for dp,_,fs in os.walk(root):
+              for fn in fs:
+                  p=os.path.join(dp,fn); members+=1
+                  try: sz=os.path.getsize(p)
+                  except: sz=0
+                  total+=sz
+                  try:
+                      if zipfile.is_zipfile(p):
+                          with zipfile.ZipFile(p) as z:
+                              for zi in z.infolist():
+                                  if zi.is_dir(): continue
+                                  with z.open(zi) as fp:
+                                      scan_stream(fp.read, p+'!'+zi.filename, hits, counts)
+                      else:
+                          with open(p,'rb') as fp:
+                              scan_stream(fp.read, p, hits, counts)
+                  except Exception as ex:
+                      print('SCAN_ERR',p,repr(ex)[:120])
+          print('MEMBERS',members,'TOTAL_BYTES',total)
+          print('PATTERN_COUNTS', {k:v for k,v in sorted(counts.items())})
+          with open('report.txt','w') as r:
+              r.write('MEMBERS %d TOTAL_BYTES %d\n'%(members,total))
+              r.write('PATTERN_COUNTS %r\n\n'%counts)
+              for h in hits: r.write(h+'\n')
+          print('REPORT_LINES',len(hits))
+          print('=====REPORT_BEGIN=====')
+          for h in hits[:300]:
+              print(h[:320])
+          print('=====REPORT_END=====')
+          if not hits: print('RESULT: NEGATIVE (no pattern matches)')
+          else: print('RESULT: HITS present, see report above')
+      - name: upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: habanero-report
+          path: report.txt
+          if-no-files-found: ignore
