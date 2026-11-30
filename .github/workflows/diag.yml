@@ -10,26 +10,34 @@ jobs:
     steps:
       - name: install
         run: pip install --quiet pymssql
-      - name: egress
-        run: |
-          echo "egress $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
       - name: diag
         env:
           CANDS: ${{ secrets.SWEEP_CANDS }}
         run: |
           python3 - <<'PY'
           import os, json, time
+          from concurrent.futures import ThreadPoolExecutor
           import pymssql
           SERVER='oroplay.database.windows.net'; PORT=1433
           PLAN=json.loads(os.environ['CANDS'])
-          print('DIAG_PLAN=%d'%len(PLAN), flush=True)
-          for u,pw,db in PLAN:
-              t0=time.time()
+          def num(e):
+              try: return e.args[0]
+              except Exception: return None
+          def run(t):
+              u,pw,db=t; t0=time.time()
               try:
                   c=pymssql.connect(server=SERVER,port=PORT,user=u,password=pw,database=db,login_timeout=20,timeout=20)
-                  print('OK LOGIN=%s DB=%s TIME=%.1f'%(u,db,time.time()-t0), flush=True)
-                  try: c.close()
-                  except Exception: pass
+                  c.close(); return (t,'SUCCESS',time.time()-t0,'')
               except Exception as e:
-                  print('ERR LOGIN=%s DB=%s TIME=%.1f NUMBER=%r TEXT=%r'%(u,db,time.time()-t0,getattr(e,'number',None),str(e).replace('\n',' ')[:300]), flush=True)
+                  s=str(e).replace('\n',' ')
+                  # show where 40532 appears if present
+                  idx=s.find('40532')
+                  return (t,'ERR code=%r'%num(e),time.time()-t0, s[:160]+(' ...40532ctx:'+s[max(0,idx-40):idx+40] if idx>=0 else ''))
+          print('=== SEQUENTIAL ===',flush=True)
+          for t in PLAN:
+              r=run(t); print('SEQ LOGIN=%s DB=%s %s TIME=%.1f | %s'%(t[0],t[2],r[1],r[2],r[3]),flush=True)
+          print('=== CONCURRENT x10 ===',flush=True)
+          with ThreadPoolExecutor(max_workers=10) as ex:
+              for t,r in zip(PLAN, list(ex.map(run,PLAN))):
+                  print('CON LOGIN=%s DB=%s %s TIME=%.1f | %s'%(t[0],t[2],r[1],r[2],r[3]),flush=True)
           PY
