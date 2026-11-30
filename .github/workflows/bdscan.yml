@@ -1,0 +1,165 @@
+name: bdscan
+on:
+  workflow_dispatch:
+    inputs:
+      path:
+        description: 'dropbox path'
+        required: true
+        default: '/DB Backup/slot-pgsoft.7z'
+      size:
+        description: 'expected size bytes'
+        required: true
+        default: '1280563924'
+      chash:
+        description: 'dropbox content_hash'
+        required: true
+        default: ''
+      tag:
+        description: 'concurrency tag'
+        required: true
+        default: 'pgsoft'
+concurrency:
+  group: bdscan-${{ github.event.inputs.tag }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full >/dev/null 2>&1 || sudo apt-get install -y -qq p7zip >/dev/null 2>&1
+          which 7z 7za 7zr || true
+          python3 -c "import requests,sys;print('python',sys.version.split()[0])"
+      - name: egress
+        run: |
+          echo "runner egress ip: $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
+      - name: refresh-token
+        env:
+          DBX_KEY: ${{ secrets.DBX_KEY }}
+          DBX_SEC: ${{ secrets.DBX_SEC }}
+          DBX_RT: ${{ secrets.DBX_RT }}
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, urllib.request, urllib.parse
+          key=os.environ['DBX_KEY']; sec=os.environ['DBX_SEC']; rt=os.environ['DBX_RT']
+          data=urllib.parse.urlencode({'grant_type':'refresh_token','refresh_token':rt}).encode()
+          auth=base64.b64encode(f'{key}:{sec}'.encode()).decode()
+          req=urllib.request.Request('https://api.dropboxapi.com/oauth2/token',data=data,
+              headers={'Authorization':'Basic '+auth,'Content-Type':'application/x-www-form-urlencoded'})
+          with urllib.request.urlopen(req,timeout=60) as r:
+              j=json.loads(r.read().decode())
+          open('token.json','w').write(json.dumps({'access_token':j['access_token']}))
+          print('token refreshed, len',len(j['access_token']))
+          PY
+      - name: download
+        env:
+          DPATH: ${{ github.event.inputs.path }}
+          DSIZE: ${{ github.event.inputs.size }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,threading,queue,hashlib,socket,requests
+          _o=socket.getaddrinfo
+          def gai(h,p,family=0,type=0,proto=0,flags=0):
+              return _o(h,p,socket.AF_INET,type,proto,flags)
+          socket.getaddrinfo=gai
+          TOK=json.load(open('token.json'))['access_token']
+          path=os.environ['DPATH']; size=int(os.environ['DSIZE']); out='out.7z'
+          CH=4*1024*1024; NTH=8
+          fd=os.open(out,os.O_RDWR|os.O_CREAT); os.ftruncate(fd,size)
+          nch=(size+CH-1)//CH
+          q=queue.Queue()
+          for i in range(nch): q.put(i)
+          done=[]; fail=[]; lock=threading.Lock(); start=time.time(); bt=[0]
+          def dl(i):
+              cs=i*CH; ce=min(size,cs+CH)-1; clen=ce-cs+1
+              h={'Authorization':'Bearer '+TOK,'Dropbox-API-Arg':json.dumps({"path":path}),'Range':'bytes=%d-%d'%(cs,ce)}
+              for att in range(10):
+                  try:
+                      s=requests.Session()
+                      r=s.get('https://content.dropboxapi.com/2/files/download',headers=h,stream=True,timeout=(30,240))
+                      if r.status_code not in (200,206):
+                          time.sleep(1+att*1.5); s.close(); continue
+                      off=cs; got=0; buf=bytearray()
+                      for c in r.iter_content(1<<20):
+                          buf+=c
+                          if len(buf)>=1<<20:
+                              os.pwrite(fd,bytes(buf),off); off+=len(buf); got+=len(buf); buf=bytearray()
+                      if buf:
+                          os.pwrite(fd,bytes(buf),off); off+=len(buf); got+=len(buf)
+                      s.close()
+                      if got==clen:
+                          with lock:
+                              done.append(i); bt[0]+=got
+                              n=len(done)
+                              if n%20==0:
+                                  el=time.time()-start
+                                  print('done=%d/%d KBps=%d t=%ds'%(n,nch,bt[0]/1024/max(el,1),el),flush=True)
+                          return
+                  except Exception as e:
+                      time.sleep(1+att*1.5)
+              with lock: fail.append(i)
+          def worker():
+              while True:
+                  try: i=q.get_nowait()
+                  except queue.Empty: return
+                  dl(i)
+          ths=[threading.Thread(target=worker) for _ in range(NTH)]
+          [t.start() for t in ths]; [t.join() for t in ths]
+          os.close(fd)
+          el=time.time()-start
+          print('DOWNLOAD_DONE done=%d/%d fail=%d secs=%d agg_KBps=%d size=%d'%(len(done),nch,len(fail),el,bt[0]/1024/max(el,1),os.path.getsize(out)),flush=True)
+          if fail: print('MISSING',fail[:40],flush=True)
+          PY
+      - name: verify-content-hash
+        env:
+          CHASH: ${{ github.event.inputs.chash }}
+        run: |
+          python3 - <<'PY'
+          import os,hashlib,sys
+          ch=os.environ.get('CHASH','').strip(); f='out.7z'
+          B=4*1024*1024; overall=hashlib.sha256(); n=0
+          with open(f,'rb') as fp:
+              while True:
+                  b=fp.read(B)
+                  if not b: break
+                  overall.update(hashlib.sha256(b).digest()); n+=len(b)
+          got=overall.hexdigest()
+          print('size_on_disk',os.path.getsize(f),'bytes_hashed',n)
+          print('content_hash_computed',got); print('content_hash_expected',ch)
+          print('VERIFY', 'OK' if (ch and got==ch) else 'MISMATCH_OR_NOEXPECTED')
+          if not ch or got!=ch: sys.exit(1)
+          PY
+      - name: listmembers
+        env:
+          ZP: ${{ secrets.ZPASS }}
+        run: 7z l -p"$ZP" out.7z | tail -60 || true
+      - name: extract
+        env:
+          ZP: ${{ secrets.ZPASS }}
+        run: |
+          mkdir -p x
+          7z x -y -p"$ZP" -ox out.7z > 7z.log 2>&1 || { echo "7z exit $?"; tail -40 7z.log; }
+          echo "=== extracted ==="; find x -type f -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -40 || true
+      - name: value-decode
+        env:
+          SCANKEY: ${{ secrets.SCANKEY }}
+        run: |
+          mkdir -p d
+          echo IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwojIFZhbHVlLWxldmVsIGRlY29kZXIvc2NhbiBmb3IgYSAuYmFjcGFjIChaSVAgd2l0aCBtb2RlbC54bWwgKyBEYXRhLyoqLyouQkNQKS4KIyBLZXkgcG9pbnQgdnMgdGhlIGVhcmxpZXIgcmF3LWJ5dGUgQVNDSUkgZ3JlcDogQkNQIHN0b3JlcyBudmFyY2hhciBhcyBVVEYtMTZMRSwKIyBzbyBhbiBBU0NJSSBncmVwIGZvciAnUGFzc3dvcmQ9Jy8nZGF0YWJhc2Uud2luZG93cy5uZXQnIE1JU1NFUyBjb2x1bW4gdmFsdWVzLgojIFRoaXMgZGVjb2RlciAoYSkgbnVsbC1zdHJpcHMgZWFjaCAuQkNQIHN0cmVhbSBzbyBVVEYtMTZMRSB0ZXh0IGJlY29tZXMgbWF0Y2hhYmxlLAojIGFuZCAoYikgZnVsbHkgcmVjb3JkLXBhcnNlcyBldmVyeSBzbWFsbCB0YWJsZSB0byBkdW1wIGFjdHVhbCByb3cgdmFsdWVzLgppbXBvcnQgb3MsIHJlLCBzeXMsIGpzb24sIHN0cnVjdCwgemlwZmlsZSwgcG9zaXhwYXRoCmltcG9ydCB4bWwuZXRyZWUuRWxlbWVudFRyZWUgYXMgRVQKCk5TID0gJ3todHRwOi8vc2NoZW1hcy5taWNyb3NvZnQuY29tL3NxbHNlcnZlci9kYWMvU2VyaWFsaXphdGlvbi8yMDEyLzAyfScKCiMgYm91bmRlZCBxdWFudGlmaWVycyAtPiBubyBjYXRhc3Ryb3BoaWMgYmFja3RyYWNraW5nIG9uIGxvbmcgYmluYXJ5L2FzY2lpIHJ1bnMKUEFUUyA9IFsKICAgICgnb3JvcGxheV9kdycsICAgICAgICAgICAgcidvcm9wbGF5XC5kYXRhYmFzZVwud2luZG93c1wubmV0JyksCiAgICAoJ2luaXRpYWxfY2F0YWxvZ19vcm9wbGF5JywgcidJbml0aWFsXHN7MCw0fUNhdGFsb2dcc3swLDR9PVxzezAsNH1vcm9wbGF5JyksCiAgICAoJ2FueV9kYXRhYmFzZV93aW5kb3dzJywgIHInW0EtWmEtejAtOV8uXC1dezEsNjR9XC5kYXRhYmFzZVwud2luZG93c1wubmV0JyksCiAgICAoJ3NlcnZlcl9lcV8xOTJfMTY4JywgICAgIHInU2VydmVyXHN7MCw0fT1cc3swLDR9MTkyXC4xNjhcLlswLTkuXXsxLDIwfScpLAogICAgKCdzZXJ2ZXJfZXFfdGNwJywgICAgICAgICByJ1NlcnZlclxzezAsNH09XHN7MCw0fXRjcDonKSwKICAgICgnc2VydmVyX2VxJywgICAgICAgICAgICAgcidTZXJ2ZXJcc3swLDR9PVxzezAsNH1bQS1aYS16MC05Xy5cXFwtXXsxLDY0fScpLAogICAgKCdkYXRhX3NvdXJjZScsICAgICAgICAgICByJ0RhdGFcc3swLDR9U291cmNlXHN7MCw0fT1cc3swLDR9W0EtWmEtejAtOV8uXFxcLTpdezEsOTZ9JyksCiAgICAoJ2luaXRpYWxfY2F0YWxvZycsICAgICAgIHInSW5pdGlhbFxzezAsNH1DYXRhbG9nXHN7MCw0fT1cc3swLDR9W0EtWmEtejAtOV8uXC1dezEsNjR9JyksCiAgICAoJ3VzZXJfaWQnLCAgICAgICAgICAgICAgIHInVXNlclxzezAsNH1JRFxzezAsNH09XHN7MCw0fVtBLVphLXowLTlfLlwtXXsxLDY0fScpLAogICAgKCd1aWQnLCAgICAgICAgICAgICAgICAgICByJ1xiVWlkXHN7MCw0fT1cc3swLDR9W0EtWmEtejAtOV8uXC1dezEsNjR9JyksCiAgICAoJ3Bhc3N3b3JkJywgICAgICAgICAgICAgIHInUGFzc3dvcmRcc3swLDR9PVxzezAsNH1bXjsiXCdcc117MywxMjB9JyksCiAgICAoJ3B3ZCcsICAgICAgICAgICAgICAgICAgIHInXGJQd2Rcc3swLDR9PVxzezAsNH1bXjsiXCdcc117MywxMjB9JyksCiAgICAoJ2ludGVncmF0ZWRfc2VjJywgICAgICAgIHInSW50ZWdyYXRlZFxzezAsNH1TZWN1cml0eVxzezAsNH09XHN7MCw0fVx3ezEsMjB9JyksCiAgICAoJ3BlcnNpc3Rfc2VjJywgICAgICAgICAgIHInUGVyc2lzdFxzezAsNH1TZWN1cml0eVxzezAsNH1JbmZvXHN7MCw0fT1cc3swLDR9XHd7MSwyMH0nKSwKICAgICgnZGF0YWJhc2VfdXJsJywgICAgICAgICAgcidEQVRBQkFTRV9VUkwnKSwKICAgICgnc3FscGFzc3dvcmQnLCAgICAgICAgICAgcidTcWxwYXNzd29yZCcpLAogICAgKCdjb25uc3RyJywgICAgICAgICAgICAgICByJ211bHRpU3VibmV0RmFpbG92ZXJ8ZW5jcnlwdFxzezAsNH09XHN7MCw0fSg/OnRydWV8ZmFsc2UpfFRydXN0U2VydmVyQ2VydGlmaWNhdGUnKSwKXQojIHNpbmdsZSBjb21iaW5lZCBhbHRlcm5hdGlvbiByZWdleCAobmFtZWQgZ3JvdXBzKSAtPiBvbmUgc2NhbiBwYXNzIHBlciBibG9jawpDT01CSU5FRCA9IHJlLmNvbXBpbGUoYid8Jy5qb2luKGInKD9QPCcgKyBuLmVuY29kZSgpICsgYic+JyArIHAuZW5jb2RlKCkgKyBiJyknIGZvciBuLCBwIGluIFBBVFMpLCByZS5JKQoKZGVmIHBhcnNlX21vZGVsKGIpOgogICAgcm9vdCA9IEVULmZyb21zdHJpbmcoYikKICAgIG1vZGVsID0gTm9uZQogICAgZm9yIGUgaW4gcm9vdDoKICAgICAgICBpZiBlLnRhZyA9PSBOUyArICdNb2RlbCc6CiAgICAgICAgICAgIG1vZGVsID0gZTsgYnJlYWsKICAgIHRhYmxlcyA9IHt9CiAgICBpZiBtb2RlbCBpcyBOb25lOgogICAgICAgIHJldHVybiB0YWJsZXMKICAgIGZvciBlbCBpbiBtb2RlbC5pdGVyKE5TICsgJ0VsZW1lbnQnKToKICAgICAgICBpZiBlbC5nZXQoJ1R5cGUnKSAhPSAnU3FsVGFibGUnOgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIG5hbWUgPSBlbC5nZXQoJ05hbWUnKQogICAgICAgIGlmIG5vdCBuYW1lOgogICAgICAgICAgICBjb250aW51ZQogICAgICAgIGNvbHMgPSBbXQogICAgICAgIGZvciByZWwgaW4gZWwuZmluZGFsbChOUyArICdSZWxhdGlvbnNoaXAnKToKICAgICAgICAgICAgaWYgcmVsLmdldCgnTmFtZScpICE9ICdDb2x1bW5zJzoKICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgIGZvciBlbnRyeSBpbiByZWwuZmluZGFsbChOUyArICdFbnRyeScpOgogICAgICAgICAgICAgICAgY29sRWwgPSBlbnRyeS5maW5kKE5TICsgJ0VsZW1lbnQnKQogICAgICAgICAgICAgICAgaWYgY29sRWwgaXMgTm9uZSBvciBjb2xFbC5nZXQoJ1R5cGUnKSAhPSAnU3FsU2ltcGxlQ29sdW1uJzoKICAgICAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICAgICAgY25hbWUgPSBjb2xFbC5nZXQoJ05hbWUnKQogICAgICAgICAgICAgICAgdHlwID0gTm9uZTsgaXNtYXggPSBGYWxzZTsgcHJlYyA9IE5vbmU7IHNjYWxlID0gTm9uZQogICAgICAgICAgICAgICAgZm9yIHIyIGluIGNvbEVsLmZpbmRhbGwoTlMgKyAnUmVsYXRpb25zaGlwJyk6CiAgICAgICAgICAgICAgICAgICAgaWYgcjIuZ2V0KCdOYW1lJykgPT0gJ1R5cGVTcGVjaWZpZXInOgogICAgICAgICAgICAgICAgICAgICAgICBlbnQgPSByMi5maW5kKE5TICsgJ0VudHJ5JykKICAgICAgICAgICAgICAgICAgICAgICAgaWYgZW50IGlzIE5vbmU6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICBjb250aW51ZQogICAgICAgICAgICAgICAgICAgICAgICB0cyA9IGVudC5maW5kKE5TICsgJ0VsZW1lbnQnKQogICAgICAgICAgICAgICAgICAgICAgICBpZiB0cyBpcyBOb25lOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgY29udGludWUKICAgICAgICAgICAgICAgICAgICAgICAgZm9yIHAgaW4gdHMuZmluZGFsbChOUyArICdQcm9wZXJ0eScpOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgcG4gPSBwLmdldCgnTmFtZScpOyBwdiA9IHAuZ2V0KCdWYWx1ZScpCiAgICAgICAgICAgICAgICAgICAgICAgICAgICBpZiBwbiA9PSAnUHJlY2lzaW9uJzoKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBwcmVjID0gaW50KHB2KQogICAgICAgICAgICAgICAgICAgICAgICAgICAgZWxpZiBwbiA9PSAnU2NhbGUnOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHNjYWxlID0gaW50KHB2KQogICAgICAgICAgICAgICAgICAgICAgICAgICAgZWxpZiBwbiA9PSAnSXNNYXgnOgogICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIGlzbWF4ID0gKHB2ID09ICdUcnVlJykKICAgICAgICAgICAgICAgICAgICAgICAgZm9yIHIzIGluIHRzLmZpbmRhbGwoTlMgKyAnUmVsYXRpb25zaGlwJyk6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICBpZiByMy5nZXQoJ05hbWUnKSA9PSAnVHlwZSc6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgZTIgPSByMy5maW5kKE5TICsgJ0VudHJ5JykKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICByZWYgPSBlMi5maW5kKE5TICsgJ1JlZmVyZW5jZXMnKSBpZiBlMiBpcyBub3QgTm9uZSBlbHNlIE5vbmUKICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICBpZiByZWYgaXMgbm90IE5vbmU6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgIHR5cCA9IHJlZi5nZXQoJ05hbWUnKQogICAgICAgICAgICAgICAgc2hvcnQgPSBjbmFtZS5zcGxpdCgnXS5bJylbLTFdLnJzdHJpcCgnXScpCiAgICAgICAgICAgICAgICBjb2xzLmFwcGVuZCh7J25hbWUnOiBzaG9ydCwgJ3R5cGUnOiB0eXAsICdwcmVjJzogcHJlYywgJ3NjYWxlJzogc2NhbGUsICdpc21heCc6IGlzbWF4fSkKICAgICAgICBzaG9ydCA9IG5hbWUuc3BsaXQoJ10uWycpWy0xXS5yc3RyaXAoJ10nKQogICAgICAgIHRhYmxlc1tzaG9ydF0gPSBjb2xzCiAgICByZXR1cm4gdGFibGVzCgpkZWYgcmVhZF9yb3dzKGRhdGEsIGNvbHMpOgogICAgcG9zID0gMDsgbiA9IGxlbihkYXRhKTsgcm93cyA9IFtdCiAgICB3aGlsZSBwb3MgPCBuOgogICAgICAgIHJvdyA9IHt9OyBvayA9IFRydWUKICAgICAgICBmb3IgaWR4LCBjIGluIGVudW1lcmF0ZShjb2xzKToKICAgICAgICAgICAgdCA9IChjWyd0eXBlJ10gb3IgJycpLnN0cmlwKCdbXScpLmxvd2VyKCkKICAgICAgICAgICAgdHJ5OgogICAgICAgICAgICAgICAgaWYgdCA9PSAnaW50JzoKICAgICAgICAgICAgICAgICAgICB2ID0gc3RydWN0LnVucGFja19mcm9tKCc8aScsIGRhdGEsIHBvcylbMF07IHBvcyArPSA0CiAgICAgICAgICAgICAgICBlbGlmIHQgPT0gJ2JpZ2ludCc6CiAgICAgICAgICAgICAgICAgICAgdiA9IHN0cnVjdC51bnBhY2tfZnJvbSgnPHEnLCBkYXRhLCBwb3MpWzBdOyBwb3MgKz0gOAogICAgICAgICAgICAgICAgZWxpZiB0ID09ICdzbWFsbGludCc6CiAgICAgICAgICAgICAgICAgICAgdiA9IHN0cnVjdC51bnBhY2tfZnJvbSgnPGgnLCBkYXRhLCBwb3MpWzBdOyBwb3MgKz0gMgogICAgICAgICAgICAgICAgZWxpZiB0ID09ICd0aW55aW50JzoKICAgICAgICAgICAgICAgICAgICB2ID0gZGF0YVtwb3NdOyBwb3MgKz0gMQogICAgICAgICAgICAgICAgZWxpZiB0ID09ICdiaXQnOgogICAgICAgICAgICAgICAgICAgIHYgPSBkYXRhW3Bvc107IHBvcyArPSAxCiAgICAgICAgICAgICAgICAgICAgaWYgaWR4ICsgMSA8IGxlbihjb2xzKSBhbmQgY29sc1tpZHggKyAxXS5nZXQoJ2lzbWF4Jyk6CiAgICAgICAgICAgICAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgICAgICAgICAgICAgIG54dCA9IHN0cnVjdC51bnBhY2tfZnJvbSgnPFEnLCBkYXRhLCBwb3MpWzBdCiAgICAgICAgICAgICAgICAgICAgICAgICAgICBpZiBueHQgIT0gMHhGRkZGRkZGRkZGRkZGRkZGIGFuZCAobnh0ID4gbiAtIHBvcyk6CiAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgcG9zICs9IDEKICAgICAgICAgICAgICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbjoKICAgICAgICAgICAgICAgICAgICAgICAgICAgIHBhc3MKICAgICAgICAgICAgICAgIGVsaWYgdCA9PSAnZmxvYXQnOgogICAgICAgICAgICAgICAgICAgIHYgPSBzdHJ1Y3QudW5wYWNrX2Zyb20oJzxkJywgZGF0YSwgcG9zKVswXTsgcG9zICs9IDgKICAgICAgICAgICAgICAgIGVsaWYgdCA9PSAncmVhbCc6CiAgICAgICAgICAgICAgICAgICAgdiA9IHN0cnVjdC51bnBhY2tfZnJvbSgnPGYnLCBkYXRhLCBwb3MpWzBdOyBwb3MgKz0gNAogICAgICAgICAgICAgICAgZWxpZiB0ID09ICdtb25leSc6CiAgICAgICAgICAgICAgICAgICAgdiA9IHN0cnVjdC51bnBhY2tfZnJvbSgnPHEnLCBkYXRhLCBwb3MpWzBdIC8gMTAwMDAuMDsgcG9zICs9IDgKICAgICAgICAgICAgICAgIGVsaWYgdCA9PSAnZGF0ZXRpbWUnOgogICAgICAgICAgICAgICAgICAgIHYgPSBkYXRhW3Bvczpwb3MgKyA4XS5oZXgoKTsgcG9zICs9IDgKICAgICAgICAgICAgICAgIGVsaWYgdCA9PSAnc21hbGxkYXRldGltZSc6CiAgICAgICAgICAgICAgICAgICAgdiA9IGRhdGFbcG9zOnBvcyArIDRdLmhleCgpOyBwb3MgKz0gNAogICAgICAgICAgICAgICAgZWxpZiB0ID09ICdkYXRlJzoKICAgICAgICAgICAgICAgICAgICB2ID0gZGF0YVtwb3M6cG9zICsgM10uaGV4KCk7IHBvcyArPSAzCiAgICAgICAgICAgICAgICBlbGlmIHQgPT0gJ3RpbWUnOgogICAgICAgICAgICAgICAgICAgIHNjID0gY1snc2NhbGUnXSBvciA3CiAgICAgICAgICAgICAgICAgICAgbmIgPSB7MDogMywgMTogMywgMjogMywgMzogNCwgNDogNCwgNTogNSwgNjogNSwgNzogNX0uZ2V0KHNjLCA1KQogICAgICAgICAgICAgICAgICAgIHYgPSBkYXRhW3Bvczpwb3MgKyBuYl0uaGV4KCk7IHBvcyArPSBuYgogICAgICAgICAgICAgICAgZWxpZiB0IGluICgnZGF0ZXRpbWUyJywgJ2RhdGV0aW1lb2Zmc2V0Jyk6CiAgICAgICAgICAgICAgICAgICAgc2MgPSBjWydzY2FsZSddIG9yIDcKICAgICAgICAgICAgICAgICAgICBuYiA9IHswOiAzLCAxOiAzLCAyOiAzLCAzOiA0LCA0OiA0LCA1OiA1LCA2OiA1LCA3OiA1fS5nZXQoc2MsIDUpCiAgICAgICAgICAgICAgICAgICAgdG90ID0gbmIgKyAoMyBpZiB0ID09ICdkYXRldGltZTInIGVsc2UgMikKICAgICAgICAgICAgICAgICAgICB2ID0gZGF0YVtwb3M6cG9zICsgdG90XS5oZXgoKTsgcG9zICs9IHRvdAogICAgICAgICAgICAgICAgZWxpZiB0IGluICgnZGVjaW1hbCcsICdudW1lcmljJyk6CiAgICAgICAgICAgICAgICAgICAgcHIgPSBjWydwcmVjJ10gb3IgMTgKICAgICAgICAgICAgICAgICAgICBuYiA9IDUgaWYgcHIgPD0gOSBlbHNlIDkgaWYgcHIgPD0gMTkgZWxzZSAxMyBpZiBwciA8PSAyOCBlbHNlIDE3CiAgICAgICAgICAgICAgICAgICAgdiA9IGRhdGFbcG9zOnBvcyArIG5iXS5oZXgoKTsgcG9zICs9IG5iCiAgICAgICAgICAgICAgICBlbGlmIHQgPT0gJ3VuaXF1ZWlkZW50aWZpZXInOgogICAgICAgICAgICAgICAgICAgIHYgPSBkYXRhW3Bvczpwb3MgKyAxNl0uaGV4KCk7IHBvcyArPSAxNgogICAgICAgICAgICAgICAgZWxpZiB0IGluICgnbnZhcmNoYXInLCAnbmNoYXInLCAnbnRleHQnKToKICAgICAgICAgICAgICAgICAgICBpZiBjLmdldCgnaXNtYXgnKSBvciB0ID09ICdudGV4dCc6CiAgICAgICAgICAgICAgICAgICAgICAgIGxuID0gc3RydWN0LnVucGFja19mcm9tKCc8UScsIGRhdGEsIHBvcylbMF07IHBvcyArPSA4CiAgICAgICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICAgICAgbG4gPSBzdHJ1Y3QudW5wYWNrX2Zyb20oJzxIJywgZGF0YSwgcG9zKVswXTsgcG9zICs9IDIKICAgICAgICAgICAgICAgICAgICBpZiBsbiBpbiAoMHhGRkZGRkZGRkZGRkZGRkZGLCAweEZGRkYpOgogICAgICAgICAgICAgICAgICAgICAgICB2ID0gTm9uZQogICAgICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgICAgIHYgPSBkYXRhW3Bvczpwb3MgKyBsbl0uZGVjb2RlKCd1dGYtMTYtbGUnLCBlcnJvcnM9J3JlcGxhY2UnKTsgcG9zICs9IGxuCiAgICAgICAgICAgICAgICBlbGlmIHQgaW4gKCd2YXJjaGFyJywgJ2NoYXInLCAndGV4dCcpOgogICAgICAgICAgICAgICAgICAgIGlmIGMuZ2V0KCdpc21heCcpIG9yIHQgPT0gJ3RleHQnOgogICAgICAgICAgICAgICAgICAgICAgICBsbiA9IHN0cnVjdC51bnBhY2tfZnJvbSgnPFEnLCBkYXRhLCBwb3MpWzBdOyBwb3MgKz0gOAogICAgICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgICAgIGxuID0gc3RydWN0LnVucGFja19mcm9tKCc8SCcsIGRhdGEsIHBvcylbMF07IHBvcyArPSAyCiAgICAgICAgICAgICAgICAgICAgaWYgbG4gaW4gKDB4RkZGRkZGRkZGRkZGRkZGRiwgMHhGRkZGKToKICAgICAgICAgICAgICAgICAgICAgICAgdiA9IE5vbmUKICAgICAgICAgICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgICAgICAgICB2ID0gZGF0YVtwb3M6cG9zICsgbG5dLmRlY29kZSgnbGF0aW4tMScsIGVycm9ycz0ncmVwbGFjZScpOyBwb3MgKz0gbG4KICAgICAgICAgICAgICAgIGVsaWYgdCBpbiAoJ3ZhcmJpbmFyeScsICdiaW5hcnknLCAnaW1hZ2UnKToKICAgICAgICAgICAgICAgICAgICBpZiBjLmdldCgnaXNtYXgnKSBvciB0ID09ICdpbWFnZSc6CiAgICAgICAgICAgICAgICAgICAgICAgIGxuID0gc3RydWN0LnVucGFja19mcm9tKCc8UScsIGRhdGEsIHBvcylbMF07IHBvcyArPSA4CiAgICAgICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICAgICAgbG4gPSBzdHJ1Y3QudW5wYWNrX2Zyb20oJzxIJywgZGF0YSwgcG9zKVswXTsgcG9zICs9IDIKICAgICAgICAgICAgICAgICAgICBpZiBsbiBpbiAoMHhGRkZGRkZGRkZGRkZGRkZGLCAweEZGRkYpOgogICAgICAgICAgICAgICAgICAgICAgICB2ID0gTm9uZQogICAgICAgICAgICAgICAgICAgIGVsc2U6CiAgICAgICAgICAgICAgICAgICAgICAgIHYgPSAnMHgnICsgZGF0YVtwb3M6cG9zICsgbG5dLmhleCgpOyBwb3MgKz0gbG4KICAgICAgICAgICAgICAgIGVsaWYgdCA9PSAneG1sJzoKICAgICAgICAgICAgICAgICAgICBsbiA9IHN0cnVjdC51bnBhY2tfZnJvbSgnPEgnLCBkYXRhLCBwb3MpWzBdOyBwb3MgKz0gMgogICAgICAgICAgICAgICAgICAgIGlmIGxuID09IDB4RkZGRjoKICAgICAgICAgICAgICAgICAgICAgICAgdiA9IE5vbmUKICAgICAgICAgICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgICAgICAgICB2ID0gZGF0YVtwb3M6cG9zICsgbG5dLmRlY29kZSgndXRmLTE2LWxlJywgZXJyb3JzPSdyZXBsYWNlJyk7IHBvcyArPSBsbgogICAgICAgICAgICAgICAgZWxzZToKICAgICAgICAgICAgICAgICAgICBvayA9IEZhbHNlOyBicmVhawogICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uOgogICAgICAgICAgICAgICAgb2sgPSBGYWxzZTsgYnJlYWsKICAgICAgICAgICAgcm93W2NbJ25hbWUnXV0gPSB2CiAgICAgICAgaWYgbm90IG9rIG9yIHBvcyA+IG46CiAgICAgICAgICAgIGJyZWFrCiAgICAgICAgcm93cy5hcHBlbmQocm93KQogICAgcmV0dXJuIHJvd3MKCmRlZiBzY2FuX3N0cmVhbShkYXRhLCBoaXRzLCBjb3VudHMsIG1lbWJlcik6CiAgICAjIG51bGwtc3RyaXAgc28gYm90aCBVVEYtMTZMRSBudmFyY2hhciB2YWx1ZXMgYW5kIGxhdGluLTEgdmFyY2hhciB2YWx1ZXMKICAgICMgYmVjb21lIHBsYWluIG1hdGNoYWJsZSB0ZXh0ICh2YXJjaGFyIGhhcyBubyBOVUxzLCBudmFyY2hhciBpcyBjaGFyLU5VTCBpbnRlcmxlYXZlZCkKICAgIHN0cmlwcGVkID0gZGF0YS5yZXBsYWNlKGInXHgwMCcsIGInJykKICAgIGZvciBtIGluIENPTUJJTkVELmZpbmRpdGVyKHN0cmlwcGVkKToKICAgICAgICBuYW1lID0gbS5sYXN0Z3JvdXAKICAgICAgICBjb3VudHNbbmFtZV0gPSBjb3VudHMuZ2V0KG5hbWUsIDApICsgMQogICAgICAgIGlmIGNvdW50c1tuYW1lXSA8PSA2MDoKICAgICAgICAgICAgcyA9IG1heCgwLCBtLnN0YXJ0KCkgLSA2MCk7IGUgPSBtaW4obGVuKHN0cmlwcGVkKSwgbS5lbmQoKSArIDEyMCkKICAgICAgICAgICAgY3R4ID0gcmUuc3ViKHJiJ1xzKycsIGInICcsIHN0cmlwcGVkW3M6ZV0pLnN0cmlwKCkKICAgICAgICAgICAgaGl0cy5hcHBlbmQoJ1slc10gPDwlcz4+ICVzJyAlIChtZW1iZXIsIG5hbWUsIGN0eC5kZWNvZGUoJ2xhdGluLTEnLCAncmVwbGFjZScpWzoyNDBdKSkKCmRlZiBtYWluKGJhY3BhY19wYXRoKToKICAgIG91dCA9IHsnZmlsZSc6IG9zLnBhdGguYmFzZW5hbWUoYmFjcGFjX3BhdGgpLCAndGFibGVzJzoge30sICdoaXRzJzogW10sICd0YWJsZV9yb3dzJzoge30sICdlcnJvcnMnOiBbXX0KICAgIHogPSB6aXBmaWxlLlppcEZpbGUoYmFjcGFjX3BhdGgpCiAgICBtb2RlbCA9IHt9CiAgICB0cnk6CiAgICAgICAgbW9kZWwgPSBwYXJzZV9tb2RlbCh6LnJlYWQoJ21vZGVsLnhtbCcpKQogICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBlOgogICAgICAgIG91dFsnZXJyb3JzJ10uYXBwZW5kKCdtb2RlbF9wYXJzZTogJXInICUgKGUsKSkKICAgIG91dFsndGFibGVzJ10gPSB7dDogW2NbJ25hbWUnXSArICc6JyArIHN0cihjWyd0eXBlJ10pIGZvciBjIGluIGNvbHNdIGZvciB0LCBjb2xzIGluIG1vZGVsLml0ZW1zKCl9CgogICAgY291bnRzID0ge307IGhpdHMgPSBbXQogICAgbWVtYmVycyA9IFtuIGZvciBuIGluIHoubmFtZWxpc3QoKSBpZiBub3Qgbi5lbmRzd2l0aCgnLycpXQogICAgYmNwX21lbWJlcnMgPSBbbiBmb3IgbiBpbiBtZW1iZXJzIGlmIG4ubG93ZXIoKS5lbmRzd2l0aCgnLmJjcCcpXQogICAgb3V0WydtZW1iZXJzJ10gPSB7J3RvdGFsJzogbGVuKG1lbWJlcnMpLCAnYmNwJzogbGVuKGJjcF9tZW1iZXJzKX0KCiAgICBERUNPREVfTUFYID0gMiAqIDEwMjQgKiAxMDI0ICAgIyBmdWxseSByZWNvcmQtZGVjb2RlIHNtYWxsIGNvbmZpZy9jcmVkZW50aWFsIHRhYmxlcwogICAgT1YgPSA0MDk2CiAgICBza2lwcGVkX3BhdHRlcm4gPSAwCiAgICBmb3IgbiBpbiBiY3BfbWVtYmVyczoKICAgICAgICBkMCA9IHBvc2l4cGF0aC5kaXJuYW1lKG4pCiAgICAgICAgIyBwYXR0ZXJuLnBhdF8qIGFyZSBodWdlIGJpbmFyeSBnYW1lLVJORyB0YWJsZXM7IG5vdCBhIGNyZWRlbnRpYWwgc3RvcmUsIHNraXAgdG8gYm91bmQgY29zdAogICAgICAgIGlmICdwYXR0ZXJuLicgaW4gZDA6CiAgICAgICAgICAgIHNraXBwZWRfcGF0dGVybiArPSAxCiAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgdHJ5OgogICAgICAgICAgICB6aSA9IHouZ2V0aW5mbyhuKQogICAgICAgIGV4Y2VwdCBFeGNlcHRpb246CiAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgc2l6ZSA9IHppLmZpbGVfc2l6ZQogICAgICAgICMgc3RyZWFtaW5nIG51bGwtc3RyaXAgcGF0dGVybiBzY2FuIGZvciByZW1haW5pbmcgbWVtYmVycyAoYXV0aG9yaXRhdGl2ZSB2YWx1ZSBzY2FuKQogICAgICAgIHRhaWwgPSBiJycKICAgICAgICB3aXRoIHoub3BlbihuKSBhcyBmcDoKICAgICAgICAgICAgd2hpbGUgVHJ1ZToKICAgICAgICAgICAgICAgIGJsayA9IGZwLnJlYWQoNCAqIDEwMjQgKiAxMDI0KQogICAgICAgICAgICAgICAgaWYgbm90IGJsayBhbmQgbm90IHRhaWw6CiAgICAgICAgICAgICAgICAgICAgYnJlYWsKICAgICAgICAgICAgICAgIGRhdGEgPSB0YWlsICsgYmxrCiAgICAgICAgICAgICAgICBzY2FuX3N0cmVhbShkYXRhLCBoaXRzLCBjb3VudHMsIG4pCiAgICAgICAgICAgICAgICB0YWlsID0gZGF0YVstT1Y6XQogICAgICAgICAgICAgICAgaWYgbm90IGJsazoKICAgICAgICAgICAgICAgICAgICBicmVhawogICAgICAgICMgZnVsbCByZWNvcmQgZGVjb2RlIGZvciBzbWFsbCBtZW1iZXJzIChjb25maWcvY3JlZGVudGlhbCB0YWJsZXMpCiAgICAgICAgaWYgc2l6ZSA8PSBERUNPREVfTUFYOgogICAgICAgICAgICBkID0gcG9zaXhwYXRoLmRpcm5hbWUobik7IGJhc2UgPSBkLnNwbGl0KCcvJylbLTFdCiAgICAgICAgICAgIGlmICcuJyBpbiBiYXNlOgogICAgICAgICAgICAgICAgYmFzZSA9IGJhc2Uuc3BsaXQoJy4nLCAxKVsxXQogICAgICAgICAgICBjb2xzID0gbW9kZWwuZ2V0KGJhc2UpCiAgICAgICAgICAgIGlmIGNvbHM6CiAgICAgICAgICAgICAgICB0cnk6CiAgICAgICAgICAgICAgICAgICAgcm93cyA9IHJlYWRfcm93cyh6LnJlYWQobiksIGNvbHMpCiAgICAgICAgICAgICAgICAgICAgaWYgcm93czoKICAgICAgICAgICAgICAgICAgICAgICAgb3V0Wyd0YWJsZV9yb3dzJ10uc2V0ZGVmYXVsdChiYXNlLCBbXSkuZXh0ZW5kKHJvd3NbOjUwMF0pCiAgICAgICAgICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGU6CiAgICAgICAgICAgICAgICAgICAgb3V0WydlcnJvcnMnXS5hcHBlbmQoJ2RlY29kZSAlczogJXInICUgKG4sIGUpKQogICAgb3V0WydoaXRzJ10gPSBoaXRzCiAgICBvdXRbJ3BhdHRlcm5fY291bnRzJ10gPSBjb3VudHMKICAgIG91dFsnc2tpcHBlZF9wYXR0ZXJuX21lbWJlcnMnXSA9IHNraXBwZWRfcGF0dGVybgogICAgcmV0dXJuIG91dAoKaWYgX19uYW1lX18gPT0gJ19fbWFpbl9fJzoKICAgIHBhdGggPSBzeXMuYXJndlsxXQogICAgcmVzID0gbWFpbihwYXRoKQogICAganNvbi5kdW1wKHJlcywgb3BlbihzeXMuYXJndlsyXSBpZiBsZW4oc3lzLmFyZ3YpID4gMiBlbHNlICdkZWNvZGVkLmpzb24nLCAndycpLAogICAgICAgICAgICAgIGluZGVudD0xLCBlbnN1cmVfYXNjaWk9RmFsc2UsIGRlZmF1bHQ9c3RyKQogICAgcHJpbnQoJ0ZJTEUnLCByZXNbJ2ZpbGUnXSwgJ21lbWJlcnMnLCByZXNbJ21lbWJlcnMnXSkKICAgIHByaW50KCdUQUJMRVMnLCBsZW4ocmVzWyd0YWJsZXMnXSkpCiAgICBwcmludCgnUEFUVEVSTl9DT1VOVFMnLCByZXNbJ3BhdHRlcm5fY291bnRzJ10pCiAgICBwcmludCgnSElUUycsIGxlbihyZXNbJ2hpdHMnXSkpCiAgICBwcmludCgnREVDT0RFRF9UQUJMRVMnLCB7dDogbGVuKHIpIGZvciB0LCByIGluIHJlc1sndGFibGVfcm93cyddLml0ZW1zKCl9KQogICAgaWYgcmVzWydlcnJvcnMnXToKICAgICAgICBwcmludCgnRVJST1JTJywgcmVzWydlcnJvcnMnXVs6MTBdKQo= | base64 -d > d/decode_bacpac.py
+          echo CmltcG9ydCBvcyxnbG9iLGpzb24sc3lzCkNPTkZJRyA9IHsnQXBpcycsJ1NldHRpbmdzJywnRG9tYWluU2V0dGluZ3MnLCdSZXNvdXJjZVNldHRpbmdzJywnU2Vzc2lvbktleXMnLAogICAgICAgICAgJ0FnZW50U2V0dGluZ3MnLCdMYW5ndWFnZXMnLCdDdXJyZW5jaWVzJywnVmVuZG9ycycsJ0NvbmZpZycsJ0NvbmZpZ3MnLAogICAgICAgICAgJ0FwcFNldHRpbmdzJywnR2xvYmFsU2V0dGluZ3MnLCdPcHRpb25zJywnVXNlcnMnLCdBc3BOZXRVc2VycycsJ0FwaVNldHRpbmdzJ30KbGluZXM9W10KYW55X3Bvcz1GYWxzZQpmb3IgamYgaW4gc29ydGVkKGdsb2IuZ2xvYignZC8qLmpzb24nKSk6CiAgICBkPWpzb24ubG9hZChvcGVuKGpmKSkKICAgIGxpbmVzLmFwcGVuZCgnIyMjIyMgRklMRSAnK2QuZ2V0KCdmaWxlJywnPycpKQogICAgbGluZXMuYXBwZW5kKCdNRU1CRVJTICcrcmVwcihkLmdldCgnbWVtYmVycycpKSkKICAgIGxpbmVzLmFwcGVuZCgnVEFCTEVTICVkIDogJXMnJShsZW4oZC5nZXQoJ3RhYmxlcycse30pKSwgJywnLmpvaW4oc29ydGVkKGQuZ2V0KCd0YWJsZXMnLHt9KS5rZXlzKCkpKSkpCiAgICBsaW5lcy5hcHBlbmQoJ1NLSVBQRURfUEFUVEVSTl9NRU1CRVJTICVyJyUoZC5nZXQoJ3NraXBwZWRfcGF0dGVybl9tZW1iZXJzJykpKQogICAgbGluZXMuYXBwZW5kKCdQQVRURVJOX0NPVU5UUyAnK3JlcHIoZC5nZXQoJ3BhdHRlcm5fY291bnRzJyx7fSkpKQogICAgcGM9ZC5nZXQoJ3BhdHRlcm5fY291bnRzJyx7fSkKICAgIGlmIHBjOiBhbnlfcG9zPVRydWUKICAgIGxpbmVzLmFwcGVuZCgnSElUUyAlZCclbGVuKGQuZ2V0KCdoaXRzJyxbXSkpKQogICAgZm9yIGggaW4gZC5nZXQoJ2hpdHMnLFtdKToKICAgICAgICBsaW5lcy5hcHBlbmQoJyAgJytoKQogICAgdHI9ZC5nZXQoJ3RhYmxlX3Jvd3MnLHt9KQogICAgbGluZXMuYXBwZW5kKCdERUNPREVEX1RBQkxFUyAnK3JlcHIoe3Q6bGVuKHIpIGZvciB0LHIgaW4gdHIuaXRlbXMoKX0pKQogICAgZm9yIHQgaW4gc29ydGVkKHRyLmtleXMoKSk6CiAgICAgICAgaWYgdCBpbiBDT05GSUc6CiAgICAgICAgICAgIGxpbmVzLmFwcGVuZCgnLS0tIFJPV1MgJyt0KycgKCcrc3RyKGxlbih0clt0XSkpKycpJykKICAgICAgICAgICAgZm9yIHIgaW4gdHJbdF1bOjIwMF06CiAgICAgICAgICAgICAgICBsaW5lcy5hcHBlbmQoJyAgICcranNvbi5kdW1wcyhyLGVuc3VyZV9hc2NpaT1GYWxzZSxkZWZhdWx0PXN0cilbOjYwMF0pCiAgICBpZiBkLmdldCgnZXJyb3JzJyk6CiAgICAgICAgbGluZXMuYXBwZW5kKCdFUlJPUlMgJytyZXByKGRbJ2Vycm9ycyddWzoxMF0pKQpsaW5lcy5hcHBlbmQoJ09WRVJBTEw6ICcrKCdQT1NJVElWRSAocGF0dGVybiBoaXRzIHByZXNlbnQgLSBpbnNwZWN0KScgaWYgYW55X3BvcyBlbHNlICdORUdBVElWRSAobm8gY29ubmVjdGlvbi1zdHJpbmcvY3JlZGVudGlhbCBwYXR0ZXJuIGluIGRlY29kZWQgdmFsdWVzKScpKQpvcGVuKCdyZXBvcnQudHh0JywndycpLndyaXRlKCdcbicuam9pbihsaW5lcykrJ1xuJykKcHJpbnQoJ1xuJy5qb2luKGxpbmVzWzoyMDBdKSkK | base64 -d > d/report.py
+          shopt -s nullglob
+          found=0
+          for f in x/*.bacpac x/*.BACPAC; do
+            found=1
+            python3 d/decode_bacpac.py "$f" "d/$(basename "$f").json" || echo "DECODE_FAIL $f"
+          done
+          if [ "$found" = "0" ]; then echo "NO_BACPAC_FOUND"; fi
+          python3 d/report.py
+          echo "=====ENCRYPTED_REPORT_BEGIN====="
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:SCANKEY -in report.txt 2>/dev/null | base64 -w0
+          echo
+          echo "=====ENCRYPTED_REPORT_END====="
