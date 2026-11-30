@@ -14,7 +14,8 @@ jobs:
       - name: install
         run: pip install --quiet pymssql
       - name: egress
-        run: echo "runner egress ip: $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
+        run: |
+          echo "runner egress ip: $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
       - name: sweep
         env:
           CANDS: ${{ secrets.SWEEP_CANDS }}
