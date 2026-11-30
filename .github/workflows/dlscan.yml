@@ -1,0 +1,227 @@
+name: dlscan
+on:
+  workflow_dispatch:
+    inputs:
+      path:
+        description: 'dropbox path'
+        required: true
+        default: '/DB Backup/slot-pgsoft.7z'
+      size:
+        description: 'expected size bytes'
+        required: true
+        default: '1280563924'
+      chash:
+        description: 'dropbox content_hash'
+        required: true
+        default: ''
+concurrency:
+  group: dlscan
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq p7zip-full >/dev/null 2>&1 || sudo apt-get install -y -qq p7zip >/dev/null 2>&1
+          which 7z 7za 7zr || true
+          python3 -c "import requests,sys;print('python',sys.version.split()[0],'requests',requests.__version__)"
+          df -h / | tail -1
+      - name: egress
+        run: |
+          echo "runner egress ip: $(curl -s --max-time 20 https://api.ipify.org || echo n/a)"
+      - name: refresh-token
+        env:
+          DBX_KEY: ${{ secrets.DBX_KEY }}
+          DBX_SEC: ${{ secrets.DBX_SEC }}
+          DBX_RT: ${{ secrets.DBX_RT }}
+        run: |
+          python3 - <<'PY'
+          import os, json, base64, urllib.request, urllib.parse
+          key=os.environ['DBX_KEY']; sec=os.environ['DBX_SEC']; rt=os.environ['DBX_RT']
+          data=urllib.parse.urlencode({'grant_type':'refresh_token','refresh_token':rt}).encode()
+          auth=base64.b64encode(f'{key}:{sec}'.encode()).decode()
+          req=urllib.request.Request('https://api.dropboxapi.com/oauth2/token',data=data,
+              headers={'Authorization':'Basic '+auth,'Content-Type':'application/x-www-form-urlencoded'})
+          with urllib.request.urlopen(req,timeout=60) as r:
+              j=json.loads(r.read().decode())
+          open('token.json','w').write(json.dumps({'access_token':j['access_token']}))
+          print('token refreshed, len',len(j['access_token']))
+          PY
+      - name: download
+        env:
+          DPATH: ${{ github.event.inputs.path }}
+          DSIZE: ${{ github.event.inputs.size }}
+        run: |
+          python3 - <<'PY'
+          import os,json,time,threading,queue,hashlib,socket,requests
+          _o=socket.getaddrinfo
+          def gai(h,p,family=0,type=0,proto=0,flags=0):
+              return _o(h,p,socket.AF_INET,type,proto,flags)
+          socket.getaddrinfo=gai
+          TOK=json.load(open('token.json'))['access_token']
+          path=os.environ['DPATH']; size=int(os.environ['DSIZE']); out='out.7z'
+          CH=4*1024*1024; NTH=8
+          fd=os.open(out,os.O_RDWR|os.O_CREAT); os.ftruncate(fd,size)
+          nch=(size+CH-1)//CH
+          q=queue.Queue()
+          for i in range(nch): q.put(i)
+          done=[]; fail=[]; lock=threading.Lock(); start=time.time(); bt=[0]
+          def dl(i):
+              cs=i*CH; ce=min(size,cs+CH)-1; clen=ce-cs+1
+              h={'Authorization':'Bearer '+TOK,'Dropbox-API-Arg':json.dumps({"path":path}),'Range':'bytes=%d-%d'%(cs,ce)}
+              for att in range(10):
+                  try:
+                      s=requests.Session()
+                      r=s.get('https://content.dropboxapi.com/2/files/download',headers=h,stream=True,timeout=(30,240))
+                      if r.status_code not in (200,206):
+                          time.sleep(1+att*1.5); s.close(); continue
+                      off=cs; got=0; buf=bytearray()
+                      for c in r.iter_content(1<<20):
+                          buf+=c
+                          if len(buf)>=1<<20:
+                              os.pwrite(fd,bytes(buf),off); off+=len(buf); got+=len(buf); buf=bytearray()
+                      if buf:
+                          os.pwrite(fd,bytes(buf),off); off+=len(buf); got+=len(buf)
+                      s.close()
+                      if got==clen:
+                          with lock:
+                              done.append(i); bt[0]+=got
+                              n=len(done)
+                              if n%20==0:
+                                  el=time.time()-start
+                                  print('done=%d/%d KBps=%d t=%ds'%(n,nch,bt[0]/1024/max(el,1),el),flush=True)
+                          return
+                  except Exception as e:
+                      time.sleep(1+att*1.5)
+              with lock: fail.append(i)
+          def worker():
+              while True:
+                  try: i=q.get_nowait()
+                  except queue.Empty: return
+                  dl(i)
+          ths=[threading.Thread(target=worker) for _ in range(NTH)]
+          [t.start() for t in ths]; [t.join() for t in ths]
+          os.close(fd)
+          el=time.time()-start
+          print('DOWNLOAD_DONE done=%d/%d fail=%d secs=%d agg_KBps=%d size=%d'%(len(done),nch,len(fail),el,bt[0]/1024/max(el,1),os.path.getsize(out)),flush=True)
+          if fail:
+              print('MISSING',fail[:40],flush=True)
+          PY
+      - name: verify-content-hash
+        env:
+          CHASH: ${{ github.event.inputs.chash }}
+        run: |
+          python3 - <<'PY'
+          import os,hashlib,sys
+          ch=os.environ.get('CHASH','').strip(); f='out.7z'
+          B=4*1024*1024; overall=hashlib.sha256(); n=0
+          with open(f,'rb') as fp:
+              while True:
+                  b=fp.read(B)
+                  if not b: break
+                  overall.update(hashlib.sha256(b).digest()); n+=len(b)
+          got=overall.hexdigest()
+          print('size_on_disk',os.path.getsize(f),'bytes_hashed',n)
+          print('content_hash_computed',got)
+          print('content_hash_expected',ch)
+          print('VERIFY', 'OK' if (ch and got==ch) else 'MISMATCH_OR_NOEXPECTED')
+          if not ch or got!=ch:
+              sys.exit(1)
+          PY
+      - name: listmembers
+        env:
+          ZP: ${{ secrets.ZPASS }}
+        run: |
+          7z l -p"$ZP" out.7z | tail -80 || true
+      - name: extract
+        env:
+          ZP: ${{ secrets.ZPASS }}
+        run: |
+          mkdir -p x
+          7z x -y -p"$ZP" -ox out.7z > 7z.log 2>&1 || { echo "7z exit $?"; tail -40 7z.log; }
+          echo "=== 7z tail ==="; tail -15 7z.log || true
+          echo "=== extracted ==="; du -sh x || true
+          find x -type f -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -60 || true
+      - name: scan
+        env:
+          SCANKEY: ${{ secrets.SCANKEY }}
+        run: |
+          python3 - <<'PY'
+          import os,re,sys,zipfile
+          PATS=[
+           ('oroplay_dw', rb'oroplay\.database\.windows\.net'),
+           ('initial_catalog_oroplay', rb'Initial\s+Catalog\s*=\s*oroplay'),
+           ('server_192_168', rb'Server\s*=\s*192\.168\.[0-9.]+'),
+           ('any_database_windows', rb'[A-Za-z0-9_.\-]+\.database\.windows\.net'),
+           ('DATABASE_URL', rb'DATABASE_URL'),
+           ('data_source', rb'Data\s+Source\s*='),
+           ('server_tcp', rb'Server\s*=\s*tcp:'),
+           ('server_eq', rb'Server\s*=\s*[A-Za-z0-9_.\\\-]+'),
+           ('user_id', rb'User\s*ID\s*='),
+           ('uid', rb'\bUid\s*='),
+           ('password', rb'Password\s*='),
+           ('pwd', rb'\bPwd\s*='),
+           ('sqlpassword', rb'Sqlpassword'),
+           ('integrity_typo', rb'Integrity=?Security'),
+           ('persist_sec', rb'Persist\s+Security\s+Info'),
+           ('secretkey', rb'SecretKey'),
+           ('api_token', rb'Token'),
+          ]
+          def scan_bytes(data, member, hits, counts):
+              low=data
+              for name,pat in PATS:
+                  for m in re.finditer(pat,low,re.I):
+                      counts[name]=counts.get(name,0)+1
+                      if counts[name]<=200:
+                          s=max(0,m.start()-70); e=min(len(data),m.end()+110)
+                          ctx=re.sub(rb'\s+',b' ',data[s:e].replace(b'\x00',b' ')).strip()
+                          hits.append('['+member+'] <<'+name+'>> '+ctx.decode('latin-1','replace')[:260])
+          def scan_stream(fp_read, member, hits, counts):
+              # stream in 4MB blocks with overlap
+              BLK=4*1024*1024; OV=512; tail=b''; 
+              while True:
+                  b=fp_read(BLK)
+                  if not b and not tail: break
+                  data=tail+b
+                  scan_bytes(data, member, hits, counts)
+                  tail=data[-OV:]
+                  if not b: break
+          root='x'; hits=[]; counts={}; members=0; total=0
+          for dp,_,fs in os.walk(root):
+              for fn in fs:
+                  p=os.path.join(dp,fn); members+=1
+                  try: sz=os.path.getsize(p)
+                  except: sz=0
+                  total+=sz
+                  try:
+                      if zipfile.is_zipfile(p):
+                          with zipfile.ZipFile(p) as z:
+                              for zi in z.infolist():
+                                  if zi.is_dir(): continue
+                                  with z.open(zi) as fp:
+                                      scan_stream(fp.read, p+'!'+zi.filename, hits, counts)
+                      else:
+                          with open(p,'rb') as fp:
+                              scan_stream(fp.read, p, hits, counts)
+                  except Exception as ex:
+                      print('SCAN_ERR',p,repr(ex)[:120])
+          # non-sensitive summary
+          print('MEMBERS',members,'TOTAL_BYTES',total)
+          print('PATTERN_COUNTS', {k:v for k,v in sorted(counts.items())})
+          with open('report.txt','w') as r:
+              r.write('MEMBERS %d TOTAL_BYTES %d\n'%(members,total))
+              r.write('PATTERN_COUNTS %r\n\n'%counts)
+              for h in hits: r.write(h+'\n')
+          print('REPORT_LINES',len(hits))
+          if not hits: print('RESULT: NEGATIVE (no pattern matches)')
+          else: print('RESULT: HITS present -> encrypted below')
+          PY
+          echo "=====ENCRYPTED_REPORT_BEGIN====="
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:SCANKEY -in report.txt 2>/dev/null | base64 -w0
+          echo
+          echo "=====ENCRYPTED_REPORT_END====="
