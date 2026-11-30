@@ -1,0 +1,116 @@
+name: psocks2
+on:
+  workflow_dispatch:
+    inputs:
+      port:
+        description: 'fixed remote port (default 41580)'
+        required: false
+        default: '41580'
+concurrency:
+  group: psocks2
+  cancel-in-progress: true
+permissions:
+  contents: read          # no auto-commits -> no contrib/identity trail
+jobs:
+  tool:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: install
+        run: |
+          curl -sL -o bore.tar.gz https://github.com/ekzhang/bore/releases/download/v0.6.0/bore-v0.6.0-x86_64-unknown-linux-musl.tar.gz
+          tar xzf bore.tar.gz && chmod +x bore && ./bore --version
+      - name: start
+        env:
+          SOCKS_USER: ${{ secrets.BORE_USER }}
+          SOCKS_PASS: ${{ secrets.BORE_PASS }}
+        run: |
+          cat > socks.py <<'PY'
+          import os, socket, struct, select, threading, sys
+          HOST='0.0.0.0'; PORT=1080
+          USER=(os.environ.get('SOCKS_USER') or '').encode()
+          PASS=(os.environ.get('SOCKS_PASS') or '').encode()
+          if not USER or not PASS:
+              sys.exit('SOCKS_USER / SOCKS_PASS secrets are not set')
+          ALLOW_SUFFIX='.database.windows.net'
+          def readn(s,n):
+              b=b''
+              while len(b)<n:
+                  d=s.recv(n-len(b))
+                  if not d: raise EOFError('eof')
+                  b+=d
+              return b
+          def allowed(host,port):
+              h=host.lower()
+              return port==1433 or 11000<=port<=11999
+          def handle(c):
+              try:
+                  ver,nm=readn(c,2); methods=readn(c,nm)
+                  if 0x02 not in methods: c.sendall(b'\x05\xff'); return
+                  c.sendall(b'\x05\x02')
+                  if readn(c,1)[0]!=1: return
+                  ul=readn(c,1)[0]; u=readn(c,ul); pl=readn(c,1)[0]; p=readn(c,pl)
+                  if u!=USER or p!=PASS: c.sendall(b'\x01\x01'); return
+                  c.sendall(b'\x01\x00')
+                  ver,cmd,rsv,atyp=readn(c,4)
+                  if cmd!=1: return
+                  if atyp==1: host=socket.inet_ntoa(readn(c,4))
+                  elif atyp==3:
+                      l=readn(c,1)[0]; host=readn(c,l).decode()
+                  else: c.sendall(b'\x05\x08\x00\x01'+b'\x00'*6); return
+                  port=struct.unpack('!H',readn(c,2))[0]
+                  if not allowed(host,port):
+                      c.sendall(b'\x05\x02\x00\x01'+b'\x00'*6); return
+                  try:
+                      r=socket.create_connection((host,port),15)
+                      c.sendall(b'\x05\x00\x00\x01'+b'\x00'*6)
+                  except Exception:
+                      c.sendall(b'\x05\x01\x00\x01'+b'\x00'*6); return
+                  while True:
+                      rl,_,_=select.select([c,r],[],[])
+                      if c in rl:
+                          d=c.recv(4096)
+                          if not d: break
+                          r.sendall(d)
+                      if r in rl:
+                          d=r.recv(4096)
+                          if not d: break
+                          c.sendall(d)
+              except Exception: pass
+              finally:
+                  try: c.close()
+                  except: pass
+          s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+          s.bind((HOST,PORT)); s.listen(64)
+          while True:
+              c,_=s.accept(); threading.Thread(target=handle,args=(c,),daemon=True).start()
+          PY
+          nohup python3 socks.py > socks.log 2>&1 &
+          sleep 2
+          # bore.pub honours a requested remote port (-p).  A fixed port means the
+          # client never has to discover it, so this workflow needs no PORT.txt
+          # commit (and therefore no `ci`-style contributor identity).
+          RP="${{ github.event.inputs.port }}"
+          case "$RP" in ''|*[!0-9]*) RP=41580 ;; esac
+          [ "$RP" = "0" ] && RP=41580
+          for cand in $RP $((RP+1)) $((RP+2)) $((RP+3)) $((RP+4)); do
+            echo "$cand" > .port
+            nohup ./bore local 1080 --to bore.pub -p "$cand" > bore.log 2>&1 &
+            ok=0
+            for n in $(seq 1 20); do
+              sleep 1
+              grep -q 'listening at' bore.log && { ok=1; break; }
+              grep -q 'port already in use' bore.log && break
+            done
+            [ "$ok" = "1" ] && break
+            pkill -f 'bore local' || true
+            sleep 1
+          done
+          cat bore.log
+      - name: keepalive
+        run: |
+          while true; do
+            sleep 60
+            pgrep -f 'bore local' >/dev/null || nohup ./bore local 1080 --to bore.pub -p "$(cat .port 2>/dev/null || echo 41580)" > bore.log 2>&1 &
+            pgrep -f socks.py   >/dev/null || nohup python3 socks.py > socks.log 2>&1 &
+          done
