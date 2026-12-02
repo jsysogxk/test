@@ -1,0 +1,73 @@
+name: rtp
+on:
+  workflow_dispatch:
+    inputs:
+      sql:
+        description: 'base64 of the SQL batch (statements joined by a line containing GO)'
+        required: true
+      db:
+        description: 'target database'
+        required: false
+        default: 'slot-pgsoft'
+concurrency:
+  group: rtp
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: deps
+        run: pip install --quiet pymssql==2.4.6
+      - name: sql
+        env:
+          AZSQL_PWD: ${{ secrets.AZSQL_PWD }}
+          SQL_B64: ${{ github.event.inputs.sql }}
+          DB: ${{ github.event.inputs.db }}
+        run: |
+          python3 - <<'PY'
+          import os, base64, json, sys
+          import pymssql
+          sql = base64.b64decode(os.environ['SQL_B64']).decode('utf-8')
+          stmts = [s for s in sql.split('\nGO\n') if s.strip()]
+          print('RTP-NSTMT', len(stmts), 'db', os.environ.get('DB'))
+          c = pymssql.connect(server='voidhex.database.windows.net', user='voidhex',
+                              password=os.environ['AZSQL_PWD'], database=os.environ['DB'],
+                              login_timeout=60, timeout=600)
+          c.autocommit(True)
+          cur = c.cursor()
+          failed = False
+          try:
+              for i, st in enumerate(stmts):
+                  try:
+                      cur.execute(st)
+                  except Exception as e:
+                      print('RTP-ERROR %d %s' % (i, repr(e)[:800])); failed = True
+                      break
+                  k = 0
+                  while True:
+                      if cur.description:
+                          cols = [d[0] for d in cur.description]
+                          rows = [[('' if x is None else str(x)) for x in r] for r in cur.fetchall()]
+                          print('RTP-RESULT %d %d %s' % (i, k, json.dumps({'cols': cols, 'rows': rows}, ensure_ascii=False)))
+                      else:
+                          print('RTP-ROWCOUNT %d %d %s' % (i, k, cur.rowcount))
+                      k += 1
+                      try:
+                          nxt = cur.nextset()
+                      except Exception:
+                          nxt = False
+                      if not nxt:
+                          break
+                  print('RTP-STMT %d done' % i)
+          finally:
+              try:
+                  c.close()
+              except Exception:
+                  pass
+          if failed:
+              sys.exit(2)
+          print('RTP-OK')
+          PY
